@@ -31,7 +31,7 @@ Also, for kicks, I included a simple detector fit by logistic regression on a Ba
 
 ---
 
-## Two Ways to Use This Repo
+## Three Ways to Use This Repo
 
 ### 1. Just Run the Trained Detector (`standalone/`)
 
@@ -62,7 +62,24 @@ uv run predict.py --version v1 --file essay.txt
 
 See [`standalone/README.md`](standalone/README.md) for `pip` instructions, sliding-window flags, and cache options.
 
-### 2. Follow or Reproduce the Full Tutorial Pipeline (Repo Root)
+### 2. Check Text in the Browser (`docs/`)
+
+[`docs/index.html`](docs/index.html) is a single static page that runs the Bag-of-Words detector entirely in the browser: paste text, get the same document score as `standalone/predict.py --model bow`, plus a passage-by-passage breakdown showing which parts look AI-written. Pasted text is scored locally and never uploaded. It can also fetch a web page: that sends the page's address to [Jina Reader](https://jina.ai/reader/), a third-party service that returns the article text (also reachable as `?url=<address>`). It has no dependencies and no build step, so it can be served from GitHub Pages (Settings → Pages → deploy from the `/docs` folder) or locally:
+
+```sh
+python3 -m http.server -d docs 8000   # then open http://localhost:8000
+```
+
+The page loads `docs/bow.bin.gz` (17.5 MiB download, 23.5 MiB in memory), a precomputed hash table of the 2.46M n-gram weights. To regenerate it from a release checkpoint and check the page against scikit-learn:
+
+```sh
+uv run docs/build_model.py   # writes docs/bow.bin.gz and docs/test_vectors.json
+node docs/test.mjs           # page scores vs. scikit-learn (agree to within 1e-4)
+```
+
+Passage scores reuse the document-level thresholds and are not separately calibrated, so read them as a guide to where to look.
+
+### 3. Follow or Reproduce the Full Tutorial Pipeline (Repo Root)
 
 Each step is one short, linear Python file:
 
