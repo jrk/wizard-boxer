@@ -24,6 +24,7 @@ textarea { width: 100%; height: min(14rem, 35vh); padding: 10px; font: 16px/1.45
 .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
 button, select, .file { font: inherit; font-size: 0.95rem; padding: 6px 12px; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
 .file input { display: none; }
+#url { flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 6px 10px; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; }
 label.pick { margin-left: auto; font-size: 0.95rem; }
 #status { min-height: 1.5em; }
 progress { width: 100%; height: 6px; }
@@ -46,8 +47,13 @@ summary { cursor: pointer; }
 </head>
 <body>
 <h1>Wizard Boxer: AI text detector</h1>
-<p>Paste text to estimate whether it was written by an AI model, and which passages look that way. Everything runs in your browser; the text never leaves your device.</p>
+<p>Paste text to estimate whether it was written by an AI model, and which passages look that way. Scoring runs in your browser; text you paste never leaves your device.</p>
 
+<form id="fetch" class="controls">
+  <input id="url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Or fetch a web page: https://example.com/article" aria-label="Web page address">
+  <button type="submit">Fetch</button>
+</form>
+<div id="source" class="muted" role="status" hidden></div>
 <textarea id="text" placeholder="Paste at least 50 words of English text here…" spellcheck="false"></textarea>
 <div class="controls">
   <button id="paste" type="button">Paste</button>
@@ -83,6 +89,7 @@ summary { cursor: pointer; }
 <details>
   <summary>About this tool</summary>
   <p>This is the bag-of-words detector from <a href="https://github.com/jrk/wizard-boxer">Wizard Boxer</a>, an open reimplementation of the Pangram AI text detector: a logistic regression over 2.46 million word and character n-gram features, trained on pre-2022 human writing paired with AI-written mirrors. The page downloads the weights once (<span id="size">about 17</span> MB) and scores text locally, giving the same answer as <code>standalone/predict.py --model bow</code>.</p>
+  <p>Fetching a web page sends its address to <a href="https://jina.ai/reader/">Jina Reader</a>, a third-party service that downloads the page and returns the main article text; the text is then scored here like anything else. Check the fetched text before trusting the result: captions, bylines and menus sometimes come along, and you can edit them out.</p>
   <p>Documents over 380 words are scored in overlapping 300-word windows. The document is flagged when the second-highest window passes the threshold (the highest, when there are only two windows), so one stray window is not enough.</p>
   <p>Limits: English only. This is the small, fast model; on the project's benchmarks it catches 89–96% of text from 2026 frontier models at the 50% threshold and 67–75% at the strict setting, and it misses most lightly AI-edited human text. No detector has a zero false-positive rate, so a score is evidence, never proof of authorship.</p>
   <p id="modelinfo" class="muted"></p>
@@ -334,6 +341,57 @@ async function loadModel(url, onProgress) {
   if (!out || at !== out.length) throw new Error("Model file is incomplete");
   return { model: initModel(out.buffer), bytes: got };
 }
+
+// Jina Reader returns the article as Markdown. Reduce it to plain prose, one paragraph per block.
+function markdownToText(md) {
+  return md.replace(/\r\n?/g, "\n")
+    .replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, "")                                  // fenced code
+    .replace(/!\[[^\]]*\]\((?:[^()]|\([^()]*\))*\)/g, "")                                   // images
+    .replace(/\[((?:[^\[\]]|\[[^\]]*\])*)\]\((?:[^()]|\([^()]*\))*\)/g, "$1")             // links
+    .replace(/<\/?[a-zA-Z][^>]*>/g, "")                                                      // stray HTML
+    .replace(/^[ \t]*\|?[ \t]*:?-{3,}[ \t:|-]*$|^[ \t]*(?:[*_=][ \t]*){3,}$/gm, "")          // rules, table rows
+    .replace(/^[ \t]*(?:>[ \t]?)+/gm, "")                                                    // quotes
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, "")                                                    // headings
+    .replace(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/gm, "")                                         // list markers
+    .replace(/(\*\*|__)(?=\S)([^\n]*?\S)\1/g, "$2")                                         // bold
+    .replace(/(^|[^\w*\\])([*_])(?=\S)([^*_\n]*?\S)\2(?![\w*])/gm, "$1$3")                  // emphasis
+    .replace(/`+/g, "").replace(/\|/g, " ")
+    .replace(/\\([\\`*_{}\[\]()#+\-.!|>~])/g, "$1")                                       // escapes
+    .replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// Jina Reader's reply is JSON when asked for it, otherwise text with a "Title: ..." preamble.
+function readerArticle(body) {
+  let title = "", content = body;
+  try {
+    const data = JSON.parse(body).data ?? {};
+    title = data.title ?? "";
+    content = data.content ?? "";
+  } catch {
+    const preamble = body.match(/^Title: (.*)\n[\s\S]*?^Markdown Content:\n/m);
+    if (preamble) { title = preamble[1]; content = body.slice(preamble[0].length); }
+  }
+  return { title: title.trim(), text: markdownToText(content) };
+}
+
+// Ask Jina Reader for the main article of a web page. A plain GET, so no CORS preflight is needed.
+async function fetchArticle(url) {
+  let resp;
+  try {
+    resp = await fetch("https://r.jina.ai/" + url, { headers: { Accept: "application/json" } });
+  } catch {
+    throw new Error("Could not reach Jina Reader");
+  }
+  const body = await resp.text();
+  if (!resp.ok) {
+    let why = `Jina Reader answered HTTP ${resp.status}`;
+    try { const err = JSON.parse(body); why = err.readableMessage || err.message || why; } catch {}
+    throw new Error(resp.status === 429 ? "Jina Reader's rate limit was reached; try again in a minute" : why);
+  }
+  const article = readerArticle(body);
+  if (!article.text) throw new Error("Jina Reader found no text on that page");
+  return article;
+}
 /* core:end */
 
 const $ = (id) => document.getElementById(id);
@@ -392,7 +450,46 @@ function update() {
 
 text.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(update, 120); });
 op.addEventListener("change", update);
-$("clear").addEventListener("click", () => { text.value = ""; update(); text.focus(); });
+$("clear").addEventListener("click", () => {
+  text.value = $("url").value = "";
+  $("source").hidden = true;
+  history.replaceState(null, "", location.pathname);
+  update();
+  text.focus();
+});
+
+async function fetchUrl() {
+  const source = $("source"), button = $("fetch").querySelector("button");
+  let url;
+  try {
+    const typed = $("url").value.trim();
+    url = new URL(/^https?:\/\//i.test(typed) ? typed : "https://" + typed);
+    if (!url.hostname.includes(".")) throw new Error();
+    url.hash = "";
+  } catch {
+    source.hidden = false;
+    source.textContent = "That does not look like a web address.";
+    return;
+  }
+  source.hidden = false;
+  source.textContent = `Fetching ${url.hostname} through Jina Reader…`;
+  button.disabled = true;
+  try {
+    const article = await fetchArticle(url.href);
+    text.value = article.text;
+    const words = article.text.split(/\s+/).length.toLocaleString();
+    source.textContent = `Fetched ${article.title ? `“${article.title}”` : url.hostname} (${words} words) through Jina Reader. Check the text below and remove anything that is not the article.`;
+    history.replaceState(null, "", "?url=" + encodeURIComponent(url.href));
+    update();
+  } catch (err) {
+    source.textContent = `${err.message}.`;
+  } finally {
+    button.disabled = false;
+  }
+}
+$("fetch").addEventListener("submit", (event) => { event.preventDefault(); fetchUrl(); });
+const linked = new URLSearchParams(location.search).get("url");
+if (linked) { $("url").value = linked; fetchUrl(); }
 $("file").addEventListener("change", async (event) => {
   const file = event.target.files[0];
   if (file) { text.value = await file.text(); update(); }

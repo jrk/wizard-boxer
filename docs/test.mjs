@@ -9,7 +9,7 @@ const here = new URL(".", import.meta.url);
 const html = fs.readFileSync(new URL("index.html", here), "utf8");
 const core = html.match(/\/\* core:start[\s\S]*?\/\* core:end \*\//)?.[0];
 if (!core) throw new Error("core block not found in index.html");
-const api = new Function(`${core}\nreturn { initModel, analyze, aggregate, passages, scoreText };`)();
+const api = new Function(`${core}\nreturn { initModel, analyze, aggregate, passages, scoreText, markdownToText, readerArticle };`)();
 
 const buf = zlib.gunzipSync(fs.readFileSync(new URL("bow.bin.gz", here)));
 const model = api.initModel(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length));
@@ -42,5 +42,28 @@ for (const [i, v] of vectors.entries()) {
 }
 const ms = performance.now() - t0;
 console.log(`${model.name}: ${vectors.length} texts, ${windows} windows, max |page - scikit-learn| = ${worst.toExponential(2)} (${ms.toFixed(0)} ms)`);
+
+// Jina Reader replies: Markdown is reduced to prose, in both the JSON and the plain-text reply shapes.
+const md = [
+  "# A Heading", "", "By *Some Author* | [Home](https://x.test/) | ![logo](https://x.test/a_b.png)", "",
+  "First **bold** paragraph with a [link (with parens)](https://x.test/a_(b)) and `code`, plus snake_case_name and 2 * 3 * 4.", "",
+  "> A quoted line", "", "- item one", "* item two", "1. item three", "", "---", "",
+  "```js", "const x = 1;", "```", "", "| a | b |", "| --- | :-: |", "| 1 | 2 |", "", "Escaped \\* star and _emphasis_ here.<br>", "", "", "", "Last.",
+].join("\n");
+const prose = [
+  "A Heading", "", "By Some Author   Home", "",
+  "First bold paragraph with a link (with parens) and code, plus snake_case_name and 2 * 3 * 4.", "",
+  "A quoted line", "", "item one", "item two", "item three", "", "  a   b", "", "  1   2", "", "Escaped * star and emphasis here.", "", "Last.",
+].join("\n");
+const cases = [
+  [JSON.stringify({ code: 200, data: { title: " The Title ", content: md } }), "The Title"],
+  [`Title: The Title\n\nURL Source: https://x.test/\n\nPublished Time: 2020-01-01\n\nMarkdown Content:\n${md}`, "The Title"],
+  [md, ""],
+];
+for (const [body, title] of cases) {
+  const got = api.readerArticle(body);
+  if (got.title !== title || got.text !== prose) { failures++; console.error("readerArticle mismatch:\n" + JSON.stringify(got, null, 1)); }
+}
+
 if (failures) { console.error(`${failures} failure(s)`); process.exit(1); }
 console.log("ok");

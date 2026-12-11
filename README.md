@@ -64,7 +64,7 @@ See [`standalone/README.md`](standalone/README.md) for `pip` instructions, slidi
 
 ### 2. Check Text in the Browser (`docs/`)
 
-[`docs/index.html`](docs/index.html) is a single static page that runs the Bag-of-Words detector entirely in the browser: paste text, get the same document score as `standalone/predict.py --model bow`, plus a passage-by-passage breakdown showing which parts look AI-written. Nothing is uploaded. It has no dependencies and no build step, so it can be served from GitHub Pages (Settings → Pages → deploy from the `/docs` folder) or locally:
+[`docs/index.html`](docs/index.html) is a single static page that runs the Bag-of-Words detector entirely in the browser: paste text, get the same document score as `standalone/predict.py --model bow`, plus a passage-by-passage breakdown showing which parts look AI-written. Pasted text is scored locally and never uploaded. It can also fetch a web page: that sends the page's address to [Jina Reader](https://jina.ai/reader/), a third-party service that returns the article text (also reachable as `?url=<address>`). It has no dependencies and no build step, so it can be served from GitHub Pages (Settings → Pages → deploy from the `/docs` folder) or locally:
 
 ```sh
 python3 -m http.server -d docs 8000   # then open http://localhost:8000
