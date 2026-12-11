@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wizard Boxer: AI text detector</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --fg: #1a1a1a; --muted: #666; --bg: #fff; --line: #ccc; --panel: #f6f6f6;
+  --link: #0b5fd6; --ai: #c2410c; --ai-rgb: 234, 88, 12; --ok: #15803d;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --fg: #e8e8e8; --muted: #a0a0a0; --bg: #161616; --line: #444; --panel: #222; --link: #7fb2ff; --ai: #fb923c; --ok: #4ade80; }
+}
+* { box-sizing: border-box; }
+body { font-family: Helvetica, Arial, sans-serif; line-height: 1.5; color: var(--fg); background: var(--bg); max-width: 800px; margin: 0 auto; padding: 20px 16px 48px; }
+h1 { font-size: 1.6rem; margin: 0 0 4px; }
+h2 { font-size: 1.1rem; margin: 28px 0 8px; }
+p { margin: 8px 0; }
+a { color: var(--link); }
+.muted { color: var(--muted); font-size: 0.9rem; }
+textarea { width: 100%; height: min(14rem, 35vh); padding: 10px; font: 16px/1.45 Helvetica, Arial, sans-serif; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; resize: vertical; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+button, select, .file { font: inherit; font-size: 0.95rem; padding: 6px 12px; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+.file input { display: none; }
+label.pick { margin-left: auto; font-size: 0.95rem; }
+#status { min-height: 1.5em; }
+progress { width: 100%; height: 6px; }
+#verdict { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--line); border-left: 6px solid var(--ok); border-radius: 4px; background: var(--panel); }
+#verdict.ai { border-left-color: var(--ai); }
+#verdict strong { font-size: 1.25rem; }
+#verdict.ai strong { color: var(--ai); }
+#map { display: flex; height: 14px; margin: 10px 0; border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
+#map i { min-width: 1px; }
+.passage { position: relative; margin: 0 0 6px; padding: 8px 10px 8px 12px; border-left: 4px solid var(--line); border-radius: 0 4px 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.95rem; }
+.passage.flag { border-left-color: var(--ai); }
+.passage b { float: right; margin: 0 0 4px 10px; padding: 0 6px; font-size: 0.8rem; font-variant-numeric: tabular-nums; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
+.passage.flag b { color: var(--ai); border-color: var(--ai); }
+table { border-collapse: collapse; font-size: 0.9rem; font-variant-numeric: tabular-nums; }
+td, th { padding: 2px 14px 2px 0; text-align: right; }
+details { margin-top: 16px; }
+summary { cursor: pointer; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>Wizard Boxer: AI text detector</h1>
+<p>Paste text to estimate whether it was written by an AI model, and which passages look that way. Everything runs in your browser; the text never leaves your device.</p>
+
+<textarea id="text" placeholder="Paste at least 50 words of English text here…" spellcheck="false"></textarea>
+<div class="controls">
+  <button id="paste" type="button">Paste</button>
+  <label class="file">Open file<input id="file" type="file" accept=".txt,.md,.text,text/*"></label>
+  <button id="clear" type="button">Clear</button>
+  <label class="pick">Setting
+    <select id="op">
+      <option value="fpr_0.001">Default (≈0.1% false positives)</option>
+      <option value="fpr_0.0001">Strict (≈0.02% false positives)</option>
+      <option value="thr_0.5">Sensitive (≈0.3% false positives)</option>
+    </select>
+  </label>
+</div>
+<div id="status" class="muted" role="status">Loading model…</div>
+<progress id="progress" max="1" value="0"></progress>
+
+<div id="result" hidden>
+  <div id="verdict"><strong></strong><div id="summary"></div></div>
+  <p id="short" class="muted" hidden>The detector was trained on passages of 50 words or more; shorter text gives less reliable scores.</p>
+  <div id="parts" hidden>
+    <h2>By passage</h2>
+    <p id="share"></p>
+    <div id="map" aria-hidden="true"></div>
+    <div id="passages"></div>
+    <p class="muted">Each passage is scored on its own, from 0 (human) to 1 (AI). The thresholds were calibrated on whole documents, so treat passage scores as a guide to where to look, not as a measurement.</p>
+  </div>
+  <details id="windetails" hidden>
+    <summary>Sliding windows used for the document score</summary>
+    <table id="windows"></table>
+  </details>
+</div>
+
+<details>
+  <summary>About this tool</summary>
+  <p>This is the bag-of-words detector from <a href="https://github.com/jrk/wizard-boxer">Wizard Boxer</a>, an open reimplementation of the Pangram AI text detector: a logistic regression over 2.46 million word and character n-gram features, trained on pre-2022 human writing paired with AI-written mirrors. The page downloads the weights once (<span id="size">about 17</span> MB) and scores text locally, giving the same answer as <code>standalone/predict.py --model bow</code>.</p>
+  <p>Documents over 380 words are scored in overlapping 300-word windows. The document is flagged when the second-highest window passes the threshold (the highest, when there are only two windows), so one stray window is not enough.</p>
+  <p>Limits: English only. This is the small, fast model; on the project's benchmarks it catches 89–96% of text from 2026 frontier models at the 50% threshold and 67–75% at the strict setting, and it misses most lightly AI-edited human text. No detector has a zero false-positive rate, so a score is evidence, never proof of authorship.</p>
+  <p id="modelinfo" class="muted"></p>
+</details>
+
+<script type="module">
+/* core:start — the detector, with no DOM access (docs/test.mjs runs this block under Node) */
+
+// Python's Unicode `\s` and `\d`, so the patterns below can be copied from data_utils.py verbatim.
+const PY_SPACE = "[\\t\\n\\v\\f\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+const py = (src) => new RegExp(src.replaceAll("\\s", PY_SPACE).replaceAll("\\d", "\\p{Nd}"), "gu");
+const PDF_HYPHEN_NL = py("([A-Za-z])-\\s*\\n\\s*([a-z])");
+const PDF_FOOTNOTE = py("(?<=[A-Za-z)\"'])([.?!,;])\\d{1,3}(?=\\s+[A-Z]|\\s|$)");
+const ELI5_LINK = py("\\[([^\\]]+)\\]\\(_URL_\\d+_\\)");
+const ELI5_BARE_URL = py("_URL_\\d+_");
+const PDF_RUNON = py("([a-z])\\.([A-Z][a-z])");
+const DIGITS = py("\\d+(?:[.,]\\d+)*");
+const SPACES = py("\\s+");
+const TOKEN = /[\p{L}\p{N}_]+/gu; // Python's (?u)\b\w+\b
+
+// normalize_text(text, mask_digits, collapse_whitespace=True)
+function normalize(text, maskDigits) {
+  text = text.normalize("NFKC").replace(/\r\n?/g, "\n")
+    .replace(PDF_HYPHEN_NL, "$1$2").replace(PDF_FOOTNOTE, "$1")
+    .replace(ELI5_LINK, "$1").replace(ELI5_BARE_URL, "")
+    .replace(PDF_RUNON, "$1. $2")
+    .replace(/``|''/g, '"').replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
+  if (maskDigits) text = text.replace(DIGITS, "0");
+  return text.replace(SPACES, " ").replace(/^ | $/g, "");
+}
+
+// Model: one open-addressing hash table over all n-grams (layout in docs/build_model.py).
+let M = null;
+function initModel(buffer) {
+  const head = new DataView(buffer);
+  if (head.getUint32(0, true) !== 0x574f4257) throw new Error("Not a Wizard Boxer model file");
+  const headerLen = head.getUint32(4, true), n = head.getUint32(8, true);
+  M = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 12, headerLen)));
+  const at = 12 + headerLen;
+  M.fp = new Uint32Array(buffer, at, n);
+  M.idf = new Uint16Array(buffer, at + 4 * n, n);
+  M.coef = new Int16Array(buffer, at + 6 * n, n);
+  M.coefUnit = M.coef_max / (32767 * 32767);
+  cacheB.fill(0);
+  return M;
+}
+
+// Slot of the n-gram whose two running hashes are (a, b), or -1 if it is not in the vocabulary.
+// The table is far bigger than the CPU cache, so recent answers are kept in a small direct-mapped
+// cache: n-grams repeat heavily within a text and between overlapping windows and passages.
+const CACHE = 1 << 16, cacheA = new Uint32Array(CACHE), cacheB = new Uint32Array(CACHE), cacheSlot = new Int32Array(CACHE);
+function find(a, b) {
+  a ^= a >>> 16; a = Math.imul(a, 0x85ebca6b); a ^= a >>> 13; a = Math.imul(a, 0xc2b2ae35); a = (a ^ (a >>> 16)) >>> 0;
+  b ^= b >>> 16; b = Math.imul(b, 0x85ebca6b); b ^= b >>> 13; b = Math.imul(b, 0xc2b2ae35); b = ((b ^ (b >>> 16)) >>> 0) || 1;
+  const k = (a ^ b) & (CACHE - 1);
+  if (cacheA[k] === a && cacheB[k] === b) return cacheSlot[k];
+  const fp = M.fp;
+  let i = a % M.home_slots;
+  for (let got; (got = fp[i]) !== b; i++) if (got === 0) { i = -1; break; }
+  cacheA[k] = a; cacheB[k] = b;
+  return (cacheSlot[k] = i);
+}
+
+// Per-text n-gram counts: a small open-addressing map from table slot to count.
+let cap = 0, keys, counts, used, nUsed = 0;
+function reserve(n) {
+  if (2 * n <= cap) return;
+  for (cap = 1024; cap < 2 * n; cap *= 2);
+  keys = new Int32Array(cap).fill(-1);
+  counts = new Int32Array(cap);
+  used = new Int32Array(cap >> 1);
+}
+function count(slot) {
+  if (slot < 0) return;
+  let k = (Math.imul(slot, 0x9e3779b1) >>> 8) & (cap - 1);
+  while (keys[k] !== slot) {
+    if (keys[k] === -1) { keys[k] = slot; used[nUsed++] = k; break; }
+    k = (k + 1) & (cap - 1);
+  }
+  counts[k]++;
+}
+
+// One TF-IDF block from the counts so far (then clears them):
+// sum(tf * idf * coef) / ||tf * idf||, with tf = 1 + ln(count).
+function block() {
+  const idf = M.idf, coef = M.coef;
+  let dot = 0, sq = 0;
+  for (let u = 0; u < nUsed; u++) {
+    const k = used[u], slot = keys[k], c = counts[k];
+    const x = (c === 1 ? 1 : 1 + Math.log(c)) * idf[slot], q = coef[slot];
+    dot += x * q * Math.abs(q);
+    sq += x * x;
+    keys[k] = -1;
+    counts[k] = 0;
+  }
+  nUsed = 0;
+  return sq === 0 ? 0 : dot / Math.sqrt(sq);
+}
+
+// P(AI) for one normalized, single-spaced text: what pipe.predict_proba does in scikit-learn.
+function score(t) {
+  if (t === "") return 1 / (1 + Math.exp(-M.intercept));
+  const padded = " " + t + " ", n = padded.length;
+  reserve(3 * n);
+
+  // char_wb 3-5 grams: each word, padded with a space on both sides, is cut into every run of
+  // 3, 4 and 5 code points. The 4- and 5-gram at a position extend the 3-gram's hash state.
+  const [ca, cb] = M.seeds.char;
+  for (let s = 0, e; s < n - 1; s = e) {
+    e = padded.indexOf(" ", s + 1);
+    for (let i = s; i < e - 1; i++) {
+      let a = ca, b = cb, j = i;
+      for (let k = 1; k <= 5 && j <= e; k++) {
+        let c = padded.charCodeAt(j++);
+        a = Math.imul(a ^ c, 0x01000193);
+        b = Math.imul(((b << 5) | (b >>> 27)) ^ c, 0x2c1b3c6d);
+        if (c >= 0xd800 && c < 0xdc00 && ((c = padded.charCodeAt(j)) & 0xfc00) === 0xdc00) { // surrogate pair
+          a = Math.imul(a ^ c, 0x01000193);
+          b = Math.imul(((b << 5) | (b >>> 27)) ^ c, 0x2c1b3c6d);
+          j++;
+        }
+        if (k >= 3) count(find(a, b));
+      }
+      if ((padded.charCodeAt(i) & 0xfc00) === 0xd800 && (padded.charCodeAt(i + 1) & 0xfc00) === 0xdc00) i++;
+    }
+  }
+  let z = block();
+
+  // Lowercased word unigrams and bigrams. A bigram "w1 w2" continues w1's hash state.
+  const [wa, wb] = M.seeds.word, lower = t.toLowerCase();
+  let prevA = 0, prevB = 0, first = true;
+  TOKEN.lastIndex = 0;
+  for (let m; (m = TOKEN.exec(lower)); ) {
+    let a = wa, b = wb, a2 = prevA, b2 = prevB;
+    for (let i = m.index, end = TOKEN.lastIndex; i < end; i++) {
+      const c = lower.charCodeAt(i);
+      a = Math.imul(a ^ c, 0x01000193);
+      b = Math.imul(((b << 5) | (b >>> 27)) ^ c, 0x2c1b3c6d);
+      a2 = Math.imul(a2 ^ c, 0x01000193);
+      b2 = Math.imul(((b2 << 5) | (b2 >>> 27)) ^ c, 0x2c1b3c6d);
+    }
+    count(find(a, b));
+    if (!first) count(find(a2, b2));
+    prevA = Math.imul(a ^ 32, 0x01000193);
+    prevB = Math.imul(((b << 5) | (b >>> 27)) ^ 32, 0x2c1b3c6d);
+    first = false;
+  }
+  z += block();
+
+  return 1 / (1 + Math.exp(-(M.intercept + M.coefUnit * z)));
+}
+
+// Score a raw passage on its own (both normalization passes, as predict.py applies them).
+const scoreText = (raw) => score(normalize(normalize(raw, false), true));
+
+// make_windows(): overlapping word windows, final window right-aligned, short tail absorbed.
+function makeWindows(n, size = 300, stride = 250, minTail = 80) {
+  if (n <= size + minTail) return [[0, n]];
+  const out = [];
+  for (let start = 0; start < n; start += stride) {
+    const end = Math.min(n, start + size);
+    if (out.length && end - start < minTail) { out[out.length - 1][1] = n; break; }
+    if (end === n && end - start < size) start = Math.max(0, n - size);
+    out.push([start, end]);
+    if (end === n) break;
+  }
+  return out;
+}
+
+// Whole-document scoring, as `predict.py --model bow --json` reports it.
+function analyze(raw) {
+  const base = normalize(raw, false);
+  const words = base === "" ? [] : base.split(" ");
+  const spans = makeWindows(words.length);
+  const windows = spans.map(([start, end]) => {
+    const text = spans.length === 1 ? base : words.slice(start, end).join(" ");
+    return { start, end, p: score(normalize(text, true)) };
+  });
+  return { nWords: words.length, windows };
+}
+
+// aggregate_windows() with the default k2 rule: 2nd-highest window on 3+ windows, max on 1-2.
+function aggregate(windows, threshold) {
+  const sorted = windows.map((w) => w.p).sort((x, y) => y - x);
+  const p = sorted.length >= 3 ? sorted[1] : sorted[0];
+  return { p, threshold, ai: p >= threshold, flagged: sorted.filter((s) => s >= threshold).length };
+}
+
+// Split raw text into passages to score separately: break at a line break once a passage has
+// MIN words, or at any sentence end once it has MAX. Returns [{start, end, words}] offsets into raw.
+function passages(raw, MIN = 80, MAX = 220) {
+  const out = [], gap = /\s+/g, enders = /[.!?]["'’”)\]]{0,2}$/;
+  let from = raw.search(/\S/), words = 0;
+  if (from < 0) return out;
+  gap.lastIndex = from;
+  for (let m; (m = gap.exec(raw)); ) {
+    const at = m.index, next = gap.lastIndex;
+    if (next >= raw.length) break; // trailing whitespace
+    words++;
+    const newlines = m[0].split("\n").length - 1;
+    const sentenceEnd = enders.test(raw.slice(Math.max(0, at - 3), at));
+    const strong = newlines >= 2 || (newlines === 1 && sentenceEnd);
+    if ((strong && words >= MIN) || ((strong || sentenceEnd) && words >= MAX)) {
+      out.push({ start: from, end: at, words });
+      from = next;
+      words = 0;
+    }
+  }
+  const end = raw.length - (raw.match(/\s*$/)[0].length);
+  if (out.length && words + 1 < MIN / 2) {
+    out[out.length - 1].end = end; // fold a short tail into the previous passage
+    out[out.length - 1].words += words + 1;
+  } else {
+    out.push({ start: from, end, words: words + 1 });
+  }
+  return out;
+}
+
+// Fetch the model, reporting download progress, and inflate it straight into one buffer of its
+// final size (the file's first 12 bytes say how big that is), so nothing is held twice.
+async function loadModel(url, onProgress) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
+  const total = Number(resp.headers.get("content-length")) || 0;
+  let got = 0;
+  let stream = resp.body.pipeThrough(new TransformStream({
+    transform(chunk, controller) { got += chunk.length; onProgress?.(got, total); controller.enqueue(chunk); },
+  }));
+  // Static hosts serve the .gz as plain bytes; skip this if the server already declared the encoding.
+  if (!resp.headers.get("content-encoding")) stream = stream.pipeThrough(new DecompressionStream("gzip"));
+  let out = null, at = 0, start = new Uint8Array(0);
+  for (const reader = stream.getReader(); ; ) {
+    let { done, value } = await reader.read();
+    if (done) break;
+    if (!out) {
+      const take = Math.min(12 - start.length, value.length);
+      start = Uint8Array.of(...start, ...value.subarray(0, take));
+      value = value.subarray(take);
+      if (start.length < 12) continue;
+      const prefix = new DataView(start.buffer);
+      out = new Uint8Array(12 + prefix.getUint32(4, true) + 8 * prefix.getUint32(8, true));
+      out.set(start);
+      at = 12;
+    }
+    if (at + value.length > out.length) throw new Error("Model file is longer than its header says");
+    out.set(value, at);
+    at += value.length;
+  }
+  if (!out || at !== out.length) throw new Error("Model file is incomplete");
+  return { model: initModel(out.buffer), bytes: got };
+}
+/* core:end */
+
+const $ = (id) => document.getElementById(id);
+const text = $("text"), op = $("op"), statusEl = $("status"), progress = $("progress");
+const mb = (bytes) => (bytes / 1e6).toFixed(1);
+const fmt = (p, digits = 2) => p.toFixed(digits);
+let ready = false, timer = 0;
+
+function el(tag, props, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function update() {
+  if (!ready) return;
+  const raw = text.value;
+  $("result").hidden = !raw.trim();
+  if (!raw.trim()) { statusEl.textContent = "Ready. Paste some text above."; return; }
+  const t0 = performance.now();
+  const threshold = M.thresholds[op.value];
+  const doc = analyze(raw), agg = aggregate(doc.windows, threshold);
+  const parts = passages(raw);
+  for (const part of parts) part.p = scoreText(raw.slice(part.start, part.end));
+  const ms = performance.now() - t0;
+
+  $("verdict").className = agg.ai ? "ai" : "";
+  $("verdict").firstElementChild.textContent = agg.ai ? "AI-generated text detected" : "No AI-generated text detected";
+  const nWin = doc.windows.length;
+  $("summary").textContent = `Document score ${fmt(agg.p, 3)} (threshold ${fmt(threshold, 3)}) · ${doc.nWords.toLocaleString()} words` +
+    (nWin > 1 ? ` · ${agg.flagged} of ${nWin} windows over the threshold` : "");
+  $("short").hidden = doc.nWords >= 50;
+
+  $("parts").hidden = parts.length < 2;
+  if (parts.length >= 2) {
+    const total = parts.reduce((sum, part) => sum + part.words, 0);
+    const flagged = parts.filter((part) => part.p >= threshold);
+    const share = Math.round((100 * flagged.reduce((sum, part) => sum + part.words, 0)) / total);
+    $("share").textContent = flagged.length
+      ? `${flagged.length} of ${parts.length} passages score over the threshold: about ${share}% of the text.`
+      : `None of the ${parts.length} passages scores over the threshold.`;
+    const tint = (p) => `rgba(var(--ai-rgb), ${(0.4 * p).toFixed(3)})`;
+    $("map").replaceChildren(...parts.map((part) => el("i", { style: `flex: ${part.words} 0 0; background: ${part.p >= threshold ? "var(--ai)" : tint(part.p)}` })));
+    $("passages").replaceChildren(...parts.map((part) =>
+      el("div", { className: part.p >= threshold ? "passage flag" : "passage", style: `background: ${tint(part.p)}` },
+        el("b", { title: "AI score for this passage" }, fmt(part.p)), raw.slice(part.start, part.end))));
+  }
+
+  $("windetails").hidden = nWin < 2;
+  if (nWin >= 2) {
+    $("windows").replaceChildren(el("tr", {}, el("th", {}, "Window"), el("th", {}, "Words"), el("th", {}, "Score")),
+      ...doc.windows.map((w, i) => el("tr", {}, el("td", {}, String(i + 1)), el("td", {}, `${w.start}–${w.end}`), el("td", {}, fmt(w.p, 3) + (w.p >= threshold ? " *" : "")))));
+  }
+  statusEl.textContent = `Scored in ${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms, on this device.`;
+}
+
+text.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(update, 120); });
+op.addEventListener("change", update);
+$("clear").addEventListener("click", () => { text.value = ""; update(); text.focus(); });
+$("file").addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  if (file) { text.value = await file.text(); update(); }
+  event.target.value = "";
+});
+if (navigator.clipboard?.readText) {
+  $("paste").addEventListener("click", async () => {
+    try { text.value = await navigator.clipboard.readText(); update(); }
+    catch { statusEl.textContent = "The browser blocked clipboard access; paste into the box instead."; }
+  });
+} else {
+  $("paste").hidden = true;
+}
+
+loadModel("bow.bin.gz", (got, total) => {
+  statusEl.textContent = `Downloading model… ${mb(got)}${total ? ` of ${mb(total)}` : ""} MB`;
+  if (total) progress.value = got / total;
+}).then(({ model, bytes }) => {
+  ready = true;
+  progress.hidden = true;
+  $("size").textContent = mb(bytes);
+  $("modelinfo").textContent = `Model ${model.name} (release ${model.release}), ${model.features.toLocaleString()} features.`;
+  update();
+}).catch((err) => {
+  progress.hidden = true;
+  statusEl.textContent = `Could not load the model: ${err.message}`;
+});
+</script>
+</body>
+</html>
